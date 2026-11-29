@@ -1,7 +1,16 @@
 """
 app.py - Streamlit UI.
 Run:  streamlit run app.py
-All logic lives in main.py; this file only handles uploads, session state and rendering.
+All logic lives in the other modules; this file only handles uploads, session state and rendering.
+
+Module map:
+    config.py      constants (models, limits, example notes)
+    ingest.py      files -> DataFrames -> SQLite
+    db.py          read-only DB access, previews, data dictionary
+    llm.py         LLMCache, CachedGroq, make_llm(s)
+    sql_engine.py  prompts, NLSQL engine, run_sql_df, write_answer
+    charts.py      chart specs + Plotly figures
+    assistant.py   TableAssistant, Reply, suggest_questions, create_assistant
 """
 import hashlib
 import os
@@ -11,7 +20,11 @@ from pathlib import Path
 import streamlit as st
 from dotenv import load_dotenv
 
-import main as core
+from assistant import Reply, create_assistant, suggest_questions
+from config import DEFAULT_CACHE_PATH, EXAMPLE_NOTES, SQL_MODEL, TEXT_MODEL
+from db import table_preview
+from ingest import build_database, load_uploads
+from llm import LLMCache
 
 # Load GROQ_API_KEY from the project's .env (next to app.py, or any parent folder / current folder)
 load_dotenv(Path(__file__).resolve().parent / ".env")
@@ -35,7 +48,7 @@ def _init_state() -> None:
         "messages": [],               # [{"role": "user"/"assistant", "content": str, "reply": Reply|None}]
         "suggestions": [],
         "pending_q": None,
-        "cache": core.LLMCache(core.DEFAULT_CACHE_PATH),
+        "cache": LLMCache(DEFAULT_CACHE_PATH),
     }
     for k, v in defaults.items():
         st.session_state.setdefault(k, v)
@@ -78,7 +91,7 @@ with st.sidebar:
                                   help="Get one free at console.groq.com. Never stored on disk.")
     api_key = typed_key or env_key
 
-    st.caption(f"SQL model: `{core.SQL_MODEL}`  \nAnswer model: `{core.TEXT_MODEL}`")
+    st.caption(f"SQL model: `{SQL_MODEL}`  \nAnswer model: `{TEXT_MODEL}`")
 
     st.subheader("1 · Upload your tables")
     uploads = st.file_uploader("CSV or Excel files", type=["csv", "tsv", "txt", "xlsx", "xlsm", "xls"],
@@ -86,7 +99,7 @@ with st.sidebar:
 
     st.subheader("2 · Notes about your data (optional)")
     notes = st.text_area(
-        "Units, meanings, join rules ...", height=140, placeholder=core.EXAMPLE_NOTES,
+        "Units, meanings, join rules ...", height=140, placeholder=EXAMPLE_NOTES,
         help="The app already profiles your columns automatically. Add anything it cannot know: units, "
              "what a column means, how tables relate. This is the biggest accuracy boost.")
 
@@ -126,9 +139,9 @@ upload_sig = _digest(*[x for name in sorted(files) for x in (name, _digest(files
 if upload_sig != S.upload_sig:
     with st.spinner("Loading files into a database..."):
         try:
-            frames = core.load_uploads(files)
+            frames = load_uploads(files)
             db_path = Path(S.workdir) / f"data_{upload_sig[:10]}.db"
-            S.tables = core.build_database(frames, db_path)
+            S.tables = build_database(frames, db_path)
             old = S.db_path
             S.db_path, S.upload_sig = db_path, upload_sig
             S.assistant, S.assistant_sig = None, None
@@ -147,7 +160,7 @@ with st.expander(f"📚 {len(S.tables)} table(s) loaded", expanded=not S.message
     for tab, t in zip(tabs, S.tables):
         with tab:
             st.caption(f"Columns: {', '.join(S.tables[t])}")
-            st.dataframe(core.table_preview(S.db_path, t, 10))
+            st.dataframe(table_preview(S.db_path, t, 10))
 
 # ---------------------------------------------------------------------------------
 # Create the assistant (needs the API key)
@@ -161,7 +174,7 @@ if S.assistant is None or S.assistant_sig != assistant_sig:
     with st.spinner("Profiling your tables and preparing the models..."):
         try:
             history = S.assistant.history if S.assistant else []
-            S.assistant, S.schema_context = core.create_assistant(api_key, S.db_path, notes, S.cache)
+            S.assistant, S.schema_context = create_assistant(api_key, S.db_path, notes, S.cache)
             S.assistant.history = history          # keep the conversation when only the key/notes change
             S.assistant_sig = assistant_sig
         except Exception as e:  # noqa: BLE001
@@ -186,7 +199,7 @@ def _set_pending(q: str) -> None:
 with st.expander("💡 Try asking", expanded=not S.messages):
     if st.button("Suggest questions for my data"):
         with st.spinner("Thinking of questions..."):
-            S.suggestions = core.suggest_questions(assistant.text_llm, S.schema_context)
+            S.suggestions = suggest_questions(assistant.text_llm, S.schema_context)
         if not S.suggestions:
             st.warning("Could not generate suggestions, just type your own question below.")
     for i, q in enumerate(S.suggestions):
@@ -196,7 +209,7 @@ with st.expander("💡 Try asking", expanded=not S.messages):
 # ---------------------------------------------------------------------------------
 # Chat
 # ---------------------------------------------------------------------------------
-def render_reply(reply: core.Reply, key: str) -> None:
+def render_reply(reply: Reply, key: str) -> None:
     if reply.error:
         st.error(reply.answer)
     else:
